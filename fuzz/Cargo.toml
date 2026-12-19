@@ -26,7 +26,7 @@ uc_journal = { path = "../uc_journal" }
 # Only for the fuzz helpers that rebuild uc_crypto's on-disk test fixtures
 # (an allowlist file is base64 public keys; Identity/Allowlist have no
 # from-bytes constructor by design). Same versions the workspace pins.
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 base64 = "0.22"
 # Only for the `uc_node_cluster_artifact` seed that re-checksums a tampered
 # cluster image, so the crafted body clears the CRC gate and actually reaches

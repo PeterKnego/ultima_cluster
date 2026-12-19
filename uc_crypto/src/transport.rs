@@ -136,7 +136,6 @@ use crate::rotation::{RotationPolicy, RotationReason, RotationState};
 use crate::schedule::{BootSalt, derive_send_key};
 use crate::seal::{open_detached, open_in_place, seal_with};
 use crate::{CryptoError, NodeId};
-use aes_gcm::aead::generic_array::GenericArray;
 use aes_gcm::{Aes256Gcm, KeyInit};
 use rand::TryRngCore;
 use rand::rngs::OsRng;
@@ -456,7 +455,7 @@ impl Transport {
                 self.self_id,
                 &self.peers.boot_salt(),
             ));
-            let cipher = Aes256Gcm::new(GenericArray::from_slice(&*key));
+            let cipher = Aes256Gcm::new((&*key).into());
             self.seal_cache = Some((epoch, cipher));
         }
         Ok(&self.seal_cache.as_ref().unwrap().1)
@@ -1243,7 +1242,7 @@ impl SharedTransport {
             .ok_or(CryptoError::NoGroupKey)?;
         let send_key: Zeroizing<[u8; 32]> =
             Zeroizing::new(derive_send_key(group_key, self.self_id, &self.boot_salt));
-        let cipher = Aes256Gcm::new(GenericArray::from_slice(&*send_key));
+        let cipher = Aes256Gcm::new((&*send_key).into());
 
         let counter = next_counter(&self.counter);
         buf[OFF_DGRAM_KEY_EPOCH..OFF_DGRAM_KEY_EPOCH + 2].copy_from_slice(&epoch.to_le_bytes());
@@ -1388,7 +1387,7 @@ impl SendHalf {
             let group_key = group.schedule().get(epoch).ok_or(CryptoError::NoGroupKey)?;
             let key: Zeroizing<[u8; 32]> =
                 Zeroizing::new(derive_send_key(group_key, self_id, boot_salt));
-            let cipher = Aes256Gcm::new(GenericArray::from_slice(&*key));
+            let cipher = Aes256Gcm::new((&*key).into());
             *cache = Some((epoch, cipher));
         }
         Ok(&cache.as_ref().unwrap().1)
