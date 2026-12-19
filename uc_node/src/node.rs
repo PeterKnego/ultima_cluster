@@ -165,6 +165,19 @@ pub(crate) enum ArchiveCmd {
     AdoptFloor { pos: u64 },
 }
 
+/// What the archive agent tells the consensus agent about the terms in its
+/// journal, in journal order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TermObs {
+    /// Recorded bytes of `term` begin at `base`.
+    Opened { term: u32, base: u64 },
+    /// #175: the journal was cut to `to`, so every earlier `Opened` at or above
+    /// it describes bytes that are gone. In-band, because only the order of
+    /// this channel separates those from observations of bytes recorded AFTER
+    /// the cut. Always sent before the cut's ack.
+    Cut { to: u64 },
+}
+
 /// Issue #6: a leader open awaiting its [`ArchiveCmd::Collapse`] ack. The SM has
 /// already decided this node leads `term`; the physical half of the open (the
 /// cut to `base`, then a fresh appender + the NewTerm frame) completes on the
@@ -1896,7 +1909,7 @@ impl Node {
         let (net_tx, net_rx) = mpsc::sync_channel::<NetEvent>(NET_EVENT_CAPACITY);
         let (ctrl_tx, ctrl_rx) = mpsc::sync_channel::<CtrlMsg>(1024);
         let (ingress_tx, ingress_rx) = mpsc::sync_channel::<Ingress>(INGRESS_CAPACITY);
-        let (obs_tx, obs_rx) = mpsc::sync_channel::<(u32, u64)>(1024);
+        let (obs_tx, obs_rx) = mpsc::sync_channel::<TermObs>(1024);
         // M7: durably-recorded CONFIG-frame observations, `(frame-END position,
         // payload bytes)` — the archive agent's config scan (`take_config_observations`)
         // forwards here; the consensus agent decodes + feeds `Event::ConfigObserved`
@@ -2383,6 +2396,11 @@ impl Node {
                         // republish the floor so the consensus guard stays honest.
                         arc_first_base.store(archive.first_base(), Ordering::Release);
                         // Infallible ack: a single slot cannot drop (one in flight).
+                        // #175: BEFORE the ack, so a consensus pass that sees the
+                        // ack finds the marker already queued. Blocking is safe:
+                        // that agent drains this channel every pass. An `Err`
+                        // means it is gone (shutdown).
+                        let _ = obs_tx.send(TermObs::Cut { to });
                         arc_slot.post(epoch, to);
                     }
                     ArchiveCmd::Collapse { epoch, to } => {
@@ -2431,6 +2449,11 @@ impl Node {
                         arc_cnc.counters().prime(to);
                         arc_prime_gen.fetch_add(1, Ordering::Release);
                         arc_first_base.store(archive.first_base(), Ordering::Release);
+                        // #175: BEFORE the ack, so a consensus pass that sees the
+                        // ack finds the marker already queued. Blocking is safe:
+                        // that agent drains this channel every pass. An `Err`
+                        // means it is gone (shutdown).
+                        let _ = obs_tx.send(TermObs::Cut { to });
                         arc_collapse_slot.post(epoch, to);
                     }
                     ArchiveCmd::Purge { below } => {
@@ -2506,11 +2529,12 @@ impl Node {
                     unsent.push(obs); // preserve position order once blocked
                     continue;
                 }
-                match obs_tx.try_send(obs) {
+                let (term, base) = obs;
+                match obs_tx.try_send(TermObs::Opened { term, base }) {
                     Ok(()) => did = true,
-                    Err(mpsc::TrySendError::Full(o)) => {
+                    Err(mpsc::TrySendError::Full(_)) => {
                         let _ = i;
-                        unsent.push(o);
+                        unsent.push(obs);
                     }
                     // Receiver gone (shutdown): stop feeding.
                     Err(mpsc::TrySendError::Disconnected(_)) => break,
@@ -2520,7 +2544,8 @@ impl Node {
                 // Everything observed so far is now in the consensus agent's
                 // hands: publish the frontier those observations describe.
                 // Ordering is the whole point — this store happens AFTER the
-                // handoff, so a reader that sees it also sees the map entries.
+                // handoff, so a reader that sees it finds the map entries in
+                // the channel (`refresh_durable` drains them before absorbing).
                 arc_obs_frontier.store(archive.recovered_position(), Ordering::Release);
             } else {
                 archive.retain_term_observations(unsent);
@@ -2827,6 +2852,7 @@ impl Node {
             trunc_slot,
             collapse_slot,
             pending_leader_open: None,
+            collapse_in_flight: None,
             next_collapse_epoch: 0,
             sender_ctrl: ctrl_tx,
             term_handle: Arc::clone(&term_handle),
@@ -4120,7 +4146,7 @@ struct Consensus {
     /// Latch: publish the static `id_and_role` cells once (first duty cycle).
     peer_band_published: bool,
     net_rx: mpsc::Receiver<NetEvent>,
-    obs_rx: mpsc::Receiver<(u32, u64)>,
+    obs_rx: mpsc::Receiver<TermObs>,
     /// M7: durably-recorded CONFIG-frame observations from the archive agent's
     /// scan, `(frame-END position, payload bytes)` — decoded + fed as
     /// `Event::ConfigObserved` in `do_work` step 1c.
@@ -4412,6 +4438,11 @@ struct Consensus {
     /// a higher term first (`Action::BecomeFollower`) — a stale ack must never
     /// resurrect a leadership the SM has already abandoned.
     pending_leader_open: Option<PendingLeaderOpen>,
+    /// #175: the newest [`ArchiveCmd::Collapse`] not yet acked. Outlives
+    /// `pending_leader_open`: stepping down abandons the OPEN, but the cut is
+    /// already queued at the archive and will still run, so durable feeds stay
+    /// suppressed until it has (see [`Consensus::refresh_durable`]).
+    collapse_in_flight: Option<u64>,
     /// Issue #6: monotonic epoch allocator for `pending_leader_open`. Purely
     /// node-local (unlike the reconcile epoch, which the SM allocates), since
     /// the SM has no notion of the collapse round-trip.
@@ -5017,29 +5048,7 @@ impl Consensus {
 
         // 1b. Drain data-stamped term observations (T4) → DataTermObserved, in
         // order (the archive ships them position-ordered).
-        // The SM's truncating latch DROPS data-plane events, and a dropped
-        // term observation is unrecoverable (see the archive's retain path):
-        // the map would stay permanently short of the bytes we hold, and the
-        // next reconcile would read the leader's newer entries as divergence
-        // and cut committed data. So buffer while a truncation is in flight
-        // and replay in position order once it acks (2026-08-16 hunt).
-        while let Ok((term, base)) = self.obs_rx.try_recv() {
-            self.pending_obs.push((term, base));
-        }
-        if self.sm.is_truncating() {
-            // Hold them; `Event::Truncated` will let the next cycle through.
-            // The truncation itself may invalidate some of these positions —
-            // that is fine, `DataTermObserved` only extends the map and the
-            // post-cut map is re-derived from what survives.
-            if !self.pending_obs.is_empty() {
-                did = true;
-            }
-        } else {
-            for (term, base) in std::mem::take(&mut self.pending_obs) {
-                self.feed(Event::DataTermObserved { term, base });
-                did = true;
-            }
-        }
+        did |= self.drain_term_observations(self.durable_seen);
         // Observations and reconciles both move the validated frontier.
         self.publish_validated_frontier();
 
@@ -13822,6 +13831,7 @@ impl Consensus {
                 let epoch = self.next_collapse_epoch;
                 self.next_collapse_epoch += 1;
                 self.pending_leader_open = Some(PendingLeaderOpen { epoch, term, base });
+                self.collapse_in_flight = Some(epoch);
                 self.trunc_tx
                     .send(ArchiveCmd::Collapse { epoch, to: base })
                     .expect("archive channel closed");
@@ -14214,15 +14224,43 @@ impl Consensus {
         }
     }
 
-    /// Archive-truncation feedback (slot ack). The map was already persisted
-    /// durably in `Action::Truncate` (persist-before-truncate), so nothing is
-    /// stored here. The `Event::Truncated{epoch, to}` is fed UNCONDITIONALLY —
-    /// physical truncation is the truth about durability and the SM's durable
-    /// clamp must run even for a stale-epoch ack. Only the MATCHING epoch clears
-    /// the emit→ack bracket, counts the truncation, and reopens the gate — and the
-    /// reopen fires only if no newer term is itself awaiting reconcile (a term
-    /// adopted mid-truncation re-armed `awaiting_reconcile`, and its fresh
-    /// reconcile in the new term must complete first).
+    /// Feed the SM the archive's term observations for bytes below `upto`, in
+    /// order. Returns whether there were any.
+    ///
+    /// #175: the SM's term map and its `durable` must describe the SAME bytes,
+    /// because an election win freezes the pair into the map this node ships.
+    /// A map lacking a term below `durable`, or holding one above it, can never
+    /// match a follower's, and every follower then truncates on every
+    /// heartbeat. So callers pass the durable the SM holds (or is about to),
+    /// anything above it waits, and a [`TermObs::Cut`] discards observations
+    /// of bytes the archive has since dropped.
+    ///
+    /// The SM's truncating latch DROPS data-plane events, and a dropped term
+    /// observation is unrecoverable (see the archive's retain path): the map
+    /// would stay permanently short of the bytes we hold, and the next
+    /// reconcile would cut committed data. So everything waits out a truncation
+    /// (2026-08-16 hunt), and likewise a leader-open collapse.
+    fn drain_term_observations(&mut self, upto: u64) -> bool {
+        while let Ok(obs) = self.obs_rx.try_recv() {
+            match obs {
+                TermObs::Opened { term, base } => self.pending_obs.push((term, base)),
+                TermObs::Cut { to } => self.pending_obs.retain(|&(_, base)| base < to),
+            }
+        }
+        if self.sm.is_truncating() || self.collapse_in_flight.is_some() {
+            return false;
+        }
+        // Position-ordered, so the part below `upto` is a prefix.
+        let n = self.pending_obs.partition_point(|&(_, base)| base < upto);
+        if n == 0 {
+            return false;
+        }
+        for (term, base) in self.pending_obs.drain(..n).collect::<Vec<_>>() {
+            self.feed(Event::DataTermObserved { term, base });
+        }
+        true
+    }
+
     /// Absorb the shared `durable` counter into `ElectionSm`. Returns whether
     /// anything moved.
     ///
@@ -14247,11 +14285,14 @@ impl Consensus {
     /// of the duty cycle (before `Event::Tick` can start a candidacy) as well as
     /// the one immediately before answering a `RequestVote`.
     ///
-    /// The `pending_leader_open` guard is issue #6's: mid-collapse the counter
+    /// The `collapse_in_flight` guard is issue #6's: mid-collapse the counter
     /// still holds the pre-cut frontier while `base` is the authoritative one,
-    /// and `base` IS `sm.durable`, so leaving it alone is exactly right.
+    /// and `base` IS `sm.durable`, so leaving it alone is exactly right. It
+    /// keys on the CUT, not on `pending_leader_open` (#175): a node deposed
+    /// before the ack has dropped the open, but the cut still runs, and a
+    /// frontier absorbed in between would stay latched above it.
     fn refresh_durable(&mut self) -> bool {
-        if self.pending_leader_open.is_some() {
+        if self.collapse_in_flight.is_some() || self.sm.is_truncating() {
             return false;
         }
         // Clamp to the TERM-OBSERVATION frontier (2026-08-16 hunt). The
@@ -14271,6 +14312,14 @@ impl Consensus {
         if d <= self.durable_seen {
             return false;
         }
+        // #175: the frontier only promises the observations are in the CHANNEL.
+        // Drain them into the map before the durable they describe. Otherwise
+        // an election won before step 1b pushes the new term first, the late
+        // observation is dropped as "not newer", and this leader ships a map
+        // lacking a term its log holds, which every follower then truncates
+        // against on every heartbeat. (Loading the frontier above, `Acquire`,
+        // is what makes every observation it covers visible to this drain.)
+        self.drain_term_observations(d);
         self.durable_seen = d;
         self.feed(Event::DurableAdvanced { durable: d });
         self.publish_validated_frontier();
@@ -14340,6 +14389,11 @@ impl Consensus {
         // The archive re-primed the counters to `to`; keep our shadow in step so
         // we don't refeed a spurious DurableAdvanced (same as `on_truncated`).
         self.durable_seen = to;
+        // Only the newest cut's ack lifts the suppression: an older one says
+        // nothing about a collapse still queued behind it.
+        if self.collapse_in_flight == Some(epoch) {
+            self.collapse_in_flight = None;
+        }
         let Some(open) = self.pending_leader_open.take_if(|o| o.epoch == epoch) else {
             return;
         };
@@ -14428,6 +14482,15 @@ impl Consensus {
         self.feed(Event::ConfigObserved { position, config });
     }
 
+    /// Archive-truncation feedback (slot ack). The map was already persisted
+    /// durably in `Action::Truncate` (persist-before-truncate), so nothing is
+    /// stored here. The `Event::Truncated{epoch, to}` is fed UNCONDITIONALLY —
+    /// physical truncation is the truth about durability and the SM's durable
+    /// clamp must run even for a stale-epoch ack. Only the MATCHING epoch clears
+    /// the emit→ack bracket, counts the truncation, and reopens the gate — and the
+    /// reopen fires only if no newer term is itself awaiting reconcile (a term
+    /// adopted mid-truncation re-armed `awaiting_reconcile`, and its fresh
+    /// reconcile in the new term must complete first).
     fn on_truncated(&mut self, epoch: u64, to: u64) {
         // The archive re-primed the counters to `to`; keep our shadow in step so
         // we don't refeed a spurious DurableAdvanced.
@@ -16120,7 +16183,7 @@ mod tests {
         fetch_rx: mpsc::Receiver<SnapFetch>,
         // Kept alive: dropping these would disconnect the consensus's endpoints.
         _net_tx: mpsc::SyncSender<NetEvent>,
-        _obs_tx: mpsc::SyncSender<(u32, u64)>,
+        _obs_tx: mpsc::SyncSender<TermObs>,
         _cfg_obs_tx: mpsc::SyncSender<(u64, Vec<u8>)>,
         _ingress_tx: mpsc::SyncSender<Ingress>,
         _trunc_rx: mpsc::Receiver<ArchiveCmd>,
@@ -16486,7 +16549,7 @@ mod tests {
         assert_eq!(boot_term, 2);
 
         let (net_tx, net_rx) = mpsc::sync_channel::<NetEvent>(64);
-        let (obs_tx, obs_rx) = mpsc::sync_channel::<(u32, u64)>(64);
+        let (obs_tx, obs_rx) = mpsc::sync_channel::<TermObs>(64);
         let (cfg_obs_tx, cfg_obs_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(64);
         let (ingress_tx, ingress_rx) = mpsc::sync_channel::<Ingress>(64);
         let (trunc_tx, trunc_rx) = mpsc::sync_channel::<ArchiveCmd>(64);
@@ -16756,6 +16819,7 @@ mod tests {
             trunc_slot,
             collapse_slot,
             pending_leader_open: None,
+            collapse_in_flight: None,
             next_collapse_epoch: 0,
             sender_ctrl,
             term_handle: Arc::new(AtomicU32::new(boot_term)),
@@ -25615,6 +25679,162 @@ mod tests {
             h.cons.cnc.counters().append.load_acquire(),
             to,
             "no NewTerm frame was appended"
+        );
+    }
+
+    /// #175: an ABANDONED leader open must keep suppressing durable feeds until
+    /// its collapse lands. `BecomeFollower` drops `pending_leader_open`, but
+    /// the cut is still queued at the archive, and the counter can still rise
+    /// above `base` first (a block whose fsync was already under way).
+    ///
+    /// Absorbing that value left `ElectionSm::durable` claiming bytes the cut
+    /// then removed. The next election advertised them, won, and recorded
+    /// `(term, base)` at a position the log did not reach, while the term
+    /// really opened at the cut. The shipped map and the bytes then disagreed
+    /// for good: every follower truncated to 0 on every heartbeat and the
+    /// cluster never committed.
+    #[test]
+    fn an_abandoned_leader_open_never_latches_the_frontier_its_collapse_cuts() {
+        let mut h = harness();
+        h.cons.feed(Event::Tick { now_ns: 301 });
+        h.cons.feed(Event::Vote {
+            from: 0,
+            term: 3,
+            granted: true,
+        });
+        let base = h.cons.pending_leader_open.expect("open in flight").base;
+        let cmd = h._trunc_rx.try_recv().expect("a collapse was commanded");
+        let ArchiveCmd::Collapse { epoch, to } = cmd else {
+            panic!("expected Collapse: {cmd:?}")
+        };
+
+        // Deposed before the archive reaches the collapse...
+        h.cons.feed(Event::RequestVote {
+            from: 0,
+            new_term: 4,
+            last_term: 1,
+            last_durable: 0,
+        });
+        assert!(h.cons.pending_leader_open.is_none(), "open abandoned");
+
+        // ...and the archive finishes the block it was already writing.
+        let doomed = base + 64;
+        h.cons.cnc.counters().durable.store_release(doomed);
+        h.cons.obs_frontier.store(doomed, Ordering::Release);
+        h.cons.refresh_durable();
+        assert_eq!(
+            h.cons.sm.durable(),
+            base,
+            "the SM latched bytes a queued collapse is about to cut"
+        );
+
+        // The cut lands; its late ack re-enables the feed at the real frontier.
+        h.cons.cnc.counters().prime(to);
+        h.cons.obs_frontier.store(to, Ordering::Release);
+        h.cons.on_collapsed(epoch, to);
+        h.cons.refresh_durable();
+        assert_eq!(h.cons.sm.durable(), to);
+
+        // Real bytes written after the cut are absorbed again.
+        h.cons.cnc.counters().durable.store_release(doomed);
+        h.cons.obs_frontier.store(doomed, Ordering::Release);
+        h.cons.refresh_durable();
+        assert_eq!(h.cons.sm.durable(), doomed, "feeds resume after the ack");
+    }
+
+    /// #175, second cause: the SM must never hold a `durable` whose bytes its
+    /// term map does not yet describe. The archive queues a block's term
+    /// observations BEFORE it raises `obs_frontier`, so absorbing the frontier
+    /// without first draining that queue leaves the observation behind in the
+    /// channel. An election won in that gap pushes the new term, and the late
+    /// observation is then dropped as "not newer": the leader ships a map that
+    /// permanently lacks a term its own log holds, and every follower cuts at
+    /// that term's base on every heartbeat.
+    #[test]
+    fn durable_is_absorbed_only_together_with_the_terms_of_its_bytes() {
+        let mut h = harness();
+        // A later term than the bytes below, so we can then campaign above it.
+        h.cons.feed(Event::RequestVote {
+            from: 0,
+            new_term: 4,
+            last_term: 1,
+            last_durable: 0,
+        });
+
+        // The archive recorded a term-3 block at 6016: observation queued
+        // first, then the counter and the frontier. No step 1b has run yet.
+        let end = 6016 + 64;
+        h._obs_tx
+            .send(TermObs::Opened {
+                term: 3,
+                base: 6016,
+            })
+            .unwrap();
+        h.cons.cnc.counters().durable.store_release(end);
+        h.cons.obs_frontier.store(end, Ordering::Release);
+        h.cons.refresh_durable();
+        assert_eq!(h.cons.sm.durable(), end);
+        assert_eq!(
+            h.cons.sm.term_map().last(),
+            Some(&(3, 6016)),
+            "durable was absorbed without the term of the bytes it covers"
+        );
+
+        // So a win in the same pass ships a map that matches the log.
+        h.cons.feed(Event::Tick {
+            now_ns: 10_000_000_000,
+        });
+        h.cons.feed(Event::Vote {
+            from: 0,
+            term: 5,
+            granted: true,
+        });
+        assert_eq!(
+            h.cons.sm.term_map(),
+            &[(1, 0), (2, 4096), (3, 6016), (5, end)]
+        );
+    }
+
+    /// #175, third cause: an observation held across a truncation must not be
+    /// replayed when the truncation removed the bytes it describes. Replayed,
+    /// it left `(10, 64)` in the map of a node cut to 0, which then led with
+    /// `[(10, 64), (15, 0), ..]`: a map no follower can match. One recorded
+    /// after the cut must still get through.
+    #[test]
+    fn an_observation_of_truncated_bytes_is_not_replayed() {
+        let mut h = harness();
+        // Adopt term 4 and reconcile against a map that cuts us to 4096.
+        h.cons.feed(Event::RequestVote {
+            from: 0,
+            new_term: 4,
+            last_term: 1,
+            last_durable: 7000,
+        });
+        // Recorded just before the cut, unread until the truncation is open.
+        let opened = |term, base| TermObs::Opened { term, base };
+        h._obs_tx.send(opened(3, 6016)).unwrap();
+        h.cons.feed(Event::TermMapReceived {
+            term: 4,
+            entries: vec![(1, 0), (4, 4096)],
+        });
+        let cmd = h._trunc_rx.try_recv().expect("a truncate was commanded");
+        let ArchiveCmd::Truncate { epoch, to } = cmd else {
+            panic!("expected Truncate: {cmd:?}")
+        };
+        assert_eq!(to, 4096);
+        h.cons.do_work();
+
+        // The archive cuts, marks the cut, acks, then records the refill.
+        h.cons.cnc.counters().prime(to);
+        h._obs_tx.send(TermObs::Cut { to }).unwrap();
+        h.cons.on_truncated(epoch, to);
+        h._obs_tx.send(opened(4, 4096)).unwrap();
+        h.cons.cnc.counters().durable.store_release(to + 4096);
+        h.cons.refresh_durable();
+        assert_eq!(
+            h.cons.sm.term_map(),
+            &[(1, 0), (4, 4096)],
+            "the map must describe the refilled log, not the cut one"
         );
     }
 
