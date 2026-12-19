@@ -32,7 +32,7 @@
 //! sealed datagram.
 
 use crate::CryptoError;
-use aes_gcm::aead::{AeadInPlace, generic_array::GenericArray};
+use aes_gcm::aead::AeadInOut;
 use aes_gcm::{Aes256Gcm, KeyInit};
 use std::ops::Range;
 use uc_protocol::v2::crypto::{COUNTER_LEN, CRYPTO_OVERHEAD, TAG_LEN, read_counter, write_counter};
@@ -68,7 +68,7 @@ fn nonce_bytes(counter: u64) -> [u8; 12] {
 /// [`seal_with`] directly instead — see `transport.rs`'s per-epoch cache,
 /// which is exactly this: one seal, N sends, one cipher construction.
 pub fn seal_in_place(buf: &mut Vec<u8>, key: &[u8; 32], counter: u64) -> Result<(), CryptoError> {
-    seal_with(buf, &Aes256Gcm::new(GenericArray::from_slice(key)), counter)
+    seal_with(buf, &Aes256Gcm::new(key.into()), counter)
 }
 
 /// Same contract as [`seal_in_place`], but takes an already-constructed
@@ -89,12 +89,11 @@ pub fn seal_with(buf: &mut Vec<u8>, cipher: &Aes256Gcm, counter: u64) -> Result<
     buf.splice(DATAGRAM_HEADER_LEN..DATAGRAM_HEADER_LEN, counter_bytes);
 
     let nonce_arr = nonce_bytes(counter);
-    let nonce = GenericArray::from_slice(&nonce_arr);
 
     let (header, rest) = buf.split_at_mut(DATAGRAM_HEADER_LEN);
     let (_counter, payload) = rest.split_at_mut(COUNTER_LEN);
     let tag = cipher
-        .encrypt_in_place_detached(nonce, &*header, payload)
+        .encrypt_inout_detached(&nonce_arr.into(), header, payload.into())
         // Unreachable in practice (aes-gcm only errors here past the ~64GiB
         // GCM plaintext limit, far beyond any UC datagram), but this is
         // still a fallible crypto call touching our own staged buffer, not
@@ -126,7 +125,7 @@ pub fn seal_with(buf: &mut Vec<u8>, cipher: &Aes256Gcm, counter: u64) -> Result<
 /// `seal_in_place`. Builds a fresh cipher per call — see [`open_with`] for a
 /// caller opening many datagrams under one key.
 pub fn open_in_place(buf: &mut Vec<u8>, key: &[u8; 32]) -> Result<u64, CryptoError> {
-    open_with(buf, &Aes256Gcm::new(GenericArray::from_slice(key)))
+    open_with(buf, &Aes256Gcm::new(key.into()))
 }
 
 /// Same contract as [`open_in_place`], but takes an already-constructed
@@ -168,7 +167,7 @@ pub fn open_with(buf: &mut Vec<u8>, cipher: &Aes256Gcm) -> Result<u64, CryptoErr
 /// unwritten bytes — both the AAD scope and the ciphertext region are
 /// derived purely from `buf.len()`.
 pub fn open_detached(buf: &mut [u8], key: &[u8; 32]) -> Result<(u64, Range<usize>), CryptoError> {
-    open_detached_with(buf, &Aes256Gcm::new(GenericArray::from_slice(key)))
+    open_detached_with(buf, &Aes256Gcm::new(key.into()))
 }
 
 /// [`open_detached`] with a caller-supplied cipher — see [`open_with`] for
@@ -190,7 +189,7 @@ pub fn open_detached_with(
 /// region starting at `DATAGRAM_HEADER_LEN + COUNTER_LEN`; callers differ
 /// only in what they do with that fact afterwards ([`open_with`] shrinks a
 /// `Vec`, [`open_detached_with`] just reports the range). This is the ONE
-/// place `decrypt_in_place_detached` is called — every `open_*` entry point
+/// place `decrypt_inout_detached` is called — every `open_*` entry point
 /// is a thin wrapper over this, never a fork of the AEAD logic.
 fn open_core(buf: &mut [u8], cipher: &Aes256Gcm) -> Result<(u64, usize), CryptoError> {
     if buf.len() < DATAGRAM_HEADER_LEN + CRYPTO_OVERHEAD {
@@ -199,19 +198,19 @@ fn open_core(buf: &mut [u8], cipher: &Aes256Gcm) -> Result<(u64, usize), CryptoE
 
     let counter = read_counter(&buf[DATAGRAM_HEADER_LEN..DATAGRAM_HEADER_LEN + COUNTER_LEN]);
     let nonce_arr = nonce_bytes(counter);
-    let nonce = GenericArray::from_slice(&nonce_arr);
 
     let (header, rest) = buf.split_at_mut(DATAGRAM_HEADER_LEN);
     let (_counter, ciphertext_and_tag) = rest.split_at_mut(COUNTER_LEN);
-    // Safe: the length check above guarantees
+    // Never `None`: the length check above guarantees
     // ciphertext_and_tag.len() == buf.len() - DATAGRAM_HEADER_LEN - COUNTER_LEN
     // >= TAG_LEN.
-    let split_at = ciphertext_and_tag.len() - TAG_LEN;
-    let (ciphertext, tag_bytes) = ciphertext_and_tag.split_at_mut(split_at);
-    let tag = GenericArray::from_slice(tag_bytes);
+    let Some((ciphertext, tag)) = ciphertext_and_tag.split_last_chunk_mut::<TAG_LEN>() else {
+        return Err(CryptoError::TooShort);
+    };
+    let split_at = ciphertext.len();
 
     cipher
-        .decrypt_in_place_detached(nonce, &*header, ciphertext, tag)
+        .decrypt_inout_detached(&nonce_arr.into(), header, ciphertext.into(), (&*tag).into())
         .map_err(|_| CryptoError::AuthFailed)?;
 
     Ok((counter, split_at))
