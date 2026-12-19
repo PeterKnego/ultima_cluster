@@ -192,6 +192,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn known_answer_test_pins_the_send_key_derivation() {
+        // Peers derive each other's send keys, so a changed derivation splits
+        // a cluster mid-roll. Value produced by the hkdf 0.12 / sha2 0.10 build.
+        assert_eq!(
+            derive_send_key(&GroupKey([7u8; 32]), 1, &BootSalt([1u8; 16])),
+            [
+                0x17, 0xad, 0x06, 0x1f, 0x04, 0xcc, 0xb8, 0x03, 0xc7, 0xeb, 0x85, 0x35, 0xa7, 0x32,
+                0xa2, 0xc6, 0x49, 0xfc, 0x03, 0x91, 0x13, 0xb2, 0x27, 0xc1, 0x77, 0x59, 0x0d, 0x4b,
+                0x54, 0x90, 0x34, 0x1b,
+            ]
+        );
+    }
+
+    #[test]
     fn derivation_separates_senders_and_boots() {
         let g = GroupKey([7u8; 32]);
         let s1 = BootSalt([1u8; 16]);

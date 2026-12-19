@@ -14,7 +14,7 @@
 //! the constant-time comparison independently.
 
 use crate::CryptoError;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use sha2::Sha256;
@@ -340,6 +340,31 @@ mod tests {
         let tag = sign(&key, &m);
         assert_eq!(tag, expected);
         assert!(verify(&key, &m, &tag));
+    }
+
+    // (b2) the tag itself, as a literal: `uc2ctl` and the node may be different
+    // builds. Value produced by the hmac 0.12 / sha2 0.10 build.
+    #[test]
+    fn known_answer_test_pins_the_admin_tag() {
+        let m = AdminMessage {
+            app_id: "app-1",
+            instance_id: 1,
+            seq: 2,
+            nonce: 3,
+            op: 4,
+            id: 5,
+            ip: 6,
+            port: 7,
+            expiry_ns: 8,
+        };
+        assert_eq!(
+            sign(&AdminKey::new("vector-key", [0x0b; 32]), &m),
+            [
+                0x9a, 0x53, 0x5b, 0x3e, 0xf3, 0x03, 0x45, 0xd2, 0x84, 0x8a, 0xd5, 0xb8, 0x33, 0x8f,
+                0xc2, 0xb0, 0x7c, 0x88, 0xa3, 0x19, 0x87, 0x9a, 0xe7, 0x87, 0xdb, 0xd2, 0x92, 0x48,
+                0x45, 0x36, 0xbc, 0x89,
+            ]
+        );
     }
 
     // (c) verify is false on any flipped byte of tag or message.

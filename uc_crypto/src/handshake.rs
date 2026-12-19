@@ -38,8 +38,8 @@
 //!
 //! **snow's transport modes hard-code empty associated data.**
 //! `StatelessTransportState::write_message` calls `StatelessCipherState::encrypt`,
-//! which is `encrypt_ad(nonce, &[], plaintext, out)` (snow-0.10.0
-//! `cipherstate.rs:170`) — the Noise spec gives transport messages no AD. Using
+//! which is `encrypt_ad(nonce, &[], plaintext, out)` (snow-0.10.3
+//! `cipherstate.rs`) — the Noise spec gives transport messages no AD. Using
 //! them would have left the 16-byte v2 header **unauthenticated on the pairwise
 //! path** while the group path authenticates it. That is not cosmetic:
 //! `DGRAM_KIND_APPEND_POSITION` is a pairwise, *header-only* kind whose entire
@@ -532,7 +532,7 @@ impl Peers {
     /// under `pending` is the peer proving it has adopted the new session, and
     /// promotes it (see the module docs). `open_in_place` leaves `buf`
     /// byte-for-byte unchanged when it fails — aes-gcm verifies the tag
-    /// *before* applying the keystream (`aes-gcm-0.10 lib.rs:305`) — so the
+    /// *before* applying the keystream (`decrypt_inout_detached` in aes-gcm 0.11) — so the
     /// second attempt sees the same bytes and no defensive copy is needed on
     /// the receive path.
     ///
@@ -750,8 +750,8 @@ impl Peers {
         let mut payload = [0u8; HS_BUF_LEN];
         let Ok(len) = hs.state.read_message(body, &mut payload) else {
             // KEEP the in-flight handshake on a failed read. snow checkpoints
-            // the symmetric state before `read_message` and restores it on
-            // error (`handshakestate.rs:336`), so a forged or corrupted message
+            // its handshake state before `read_message` and restores it on
+            // error (`HandshakeState::read_message`), so a forged or corrupted message
             // 2 does NOT poison the handshake — the real message 2, or tick's
             // retransmit, still completes. Dropping `hs` here instead would
             // hand any off-path attacker a trivial handshake-cancel DoS: spray
@@ -1704,6 +1704,51 @@ mod tests {
         let (a_up, b_up) = pump(&mut a, &mut b, acts);
         assert!(a_up && b_up, "a forged message 2 must not cancel the link");
         assert_traffic_flows(&mut a, &mut b, 1);
+    }
+
+    #[test]
+    fn a_tampered_genuine_message_two_cannot_cancel_an_in_flight_handshake() {
+        // Unlike the junk above, these bytes are B's REAL message 2 with one
+        // byte flipped, so the read gets past the key exchange and fails only
+        // at the last tag check, with both symmetric and cipher state already
+        // advanced. `on_resp` keeps the attempt, so this is what must survive.
+        // RUSTSEC-2026-0626: snow 0.10.0 did not roll the cipher state back.
+        // This test passes there too, because message 2's `ee`/`se` re-key the
+        // cipher before it is used; it pins the property, not that fix.
+        let (mut a, mut b) = authorized_pair();
+        let init = a.initiate(B_ID, 0);
+        let [HandshakeAction::Send { kind, body, .. }] = init.as_slice() else {
+            panic!("expected one message 1: {init:?}")
+        };
+        let answer = b.on_message(A_ID, *kind, body, 0);
+        let genuine = answer
+            .iter()
+            .find_map(|act| match act {
+                HandshakeAction::Send { kind, body, .. } if *kind == DGRAM_KIND_HS_RESP => {
+                    Some(body.clone())
+                }
+                _ => None,
+            })
+            .expect("B answers with message 2");
+
+        for at in 0..genuine.len() {
+            let mut forged = genuine.clone();
+            forged[at] ^= 0x01;
+            let out = a.on_message(B_ID, DGRAM_KIND_HS_RESP, &forged, 0);
+            assert!(
+                matches!(out.as_slice(), [HandshakeAction::Failed { .. }]),
+                "byte {at} flipped: {out:?}"
+            );
+        }
+
+        let out = a.on_message(B_ID, DGRAM_KIND_HS_RESP, &genuine, 0);
+        assert!(
+            out.iter()
+                .any(|act| matches!(act, HandshakeAction::Established { .. })),
+            "the genuine message 2 must still complete: {out:?}"
+        );
+        assert_traffic_flows(&mut a, &mut b, 1);
+        assert_traffic_flows(&mut b, &mut a, 1);
     }
 
     #[test]

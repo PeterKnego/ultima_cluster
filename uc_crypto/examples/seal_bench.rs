@@ -32,7 +32,7 @@
 //!
 //! ```text
 //! cargo run -p uc_crypto --release --example seal_bench                    # as shipped
-//! RUSTFLAGS="--cfg aes_force_soft --cfg polyval_force_soft" \
+//! RUSTFLAGS='--cfg aes_backend="soft" --cfg polyval_backend="soft"' \
 //!   cargo run -p uc_crypto --release --example seal_bench                  # forced software
 //! ```
 //!
@@ -41,14 +41,13 @@
 //! same (software) code and any throughput number taken on that host describes
 //! the wrong system.
 //!
-//! `--cfg aes_force_soft` / `--cfg polyval_force_soft` are the `aes` and
+//! `--cfg aes_backend="soft"` / `--cfg polyval_backend="soft"` are the `aes` and
 //! `polyval` crates' own documented escape hatches for exactly this; nothing
 //! in UC reads them.
 
 use std::hint::black_box;
 use std::time::Instant;
 
-use aes_gcm::aead::generic_array::GenericArray;
 use aes_gcm::{Aes256Gcm, KeyInit};
 use uc_crypto::seal::{open_with, seal_with};
 use uc_protocol::v2::datagram::DATAGRAM_HEADER_LEN;
@@ -61,7 +60,7 @@ const ITERS: usize = 200_000;
 
 fn main() {
     let key = [0x5Au8; 32];
-    let cipher = Aes256Gcm::new(GenericArray::from_slice(&key));
+    let cipher = Aes256Gcm::new((&key).into());
 
     // Staged exactly as the sender agent stages one: header then payload.
     let template: Vec<u8> = {
@@ -122,7 +121,7 @@ fn main() {
     println!("------------------------------------------------------------------------");
     println!(
         "Compare against a forced-software build to confirm hardware dispatch:\n  \
-         RUSTFLAGS=\"--cfg aes_force_soft --cfg polyval_force_soft\" \\\n    \
+         RUSTFLAGS='--cfg aes_backend=\"soft\" --cfg polyval_backend=\"soft\"' \\\n    \
          cargo run -p uc_crypto --release --example seal_bench\n\
          Several-fold slower there = AES-NI is engaging here. Within noise = it is not."
     );
