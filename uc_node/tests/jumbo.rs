@@ -395,6 +395,57 @@ fn consensus_failed(n: &Node) -> bool {
         .expect("a node always has a consensus agent")
 }
 
+/// No node refused a path at any point in the test, restart included.
+fn assert_no_refusal(buf: &Arc<Mutex<Vec<u8>>>) {
+    let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    assert!(
+        !text.contains("path_below_committed_mtu"),
+        "no refusal anywhere: {text}"
+    );
+}
+
+/// Wait until `restarted` has adopted the 8960 rung and its join gate, if it
+/// armed one, has passed; returns the records logged since `from`.
+///
+/// Read from the node's own records, not from `datagram_mtu()` plus
+/// `jumbo_gate_pending`: the cluster agent publishes the rung, and the consensus
+/// agent arms the gate on a later pass and raises the flag on the one after, so
+/// "8960 and not pending" is also true BEFORE the gate exists (nightly
+/// 50469193820).
+fn await_join_gate_settled(
+    restarted: &Node,
+    id: usize,
+    buf: &Arc<Mutex<Vec<u8>>>,
+    from: usize,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = String::from_utf8(buf.lock().unwrap()[from..].to_vec()).unwrap();
+        assert!(
+            !consensus_failed(restarted),
+            "a healthy restart must never fail-stop\n--- capture buffer ---\n{text}--- end ---"
+        );
+        let logged = |event: &str| text.contains(&format!(r#""event":"{event}","node":{id},"#));
+        let pending = restarted
+            .observability()
+            .jumbo_gate_pending
+            .load(Ordering::Acquire);
+        if logged("payload_ceiling_adopted")
+            && (!logged("jumbo_join_gate_armed") || logged("jumbo_gate_passed"))
+            && restarted.datagram_mtu() == 8960
+            && !pending
+        {
+            return text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restart never converged: rung {}, gate pending {pending}\n{text}",
+            restarted.datagram_mtu()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// Wait until every node in `nodes` has fail-stopped its consensus agent AND
 /// the named refusal has landed in the capture buffer.
 ///
@@ -578,39 +629,11 @@ fn a_healthy_restart_on_a_jumbo_cluster_does_not_refuse() {
     let victim = (leader + 1) % 3;
     nodes.remove(victim).stop();
     fleet.rebind(victim);
+    let from = buf.lock().unwrap().len();
     let restarted = fleet.start(victim, FaultConfig::default());
 
-    // Two things must both become true, and neither may be read before the
-    // other: the node ADOPTS the committed rung (the cluster replay reaches
-    // it — before that there is no gate to clear, so a bare pending check
-    // would pass vacuously), and the gate then CLEARS. The first round of
-    // probes is due immediately, so this is a ~1 s wait.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        assert!(
-            !consensus_failed(&restarted),
-            "a healthy restart must never fail-stop\n--- capture buffer ---\n{}--- end ---",
-            String::from_utf8(buf.lock().unwrap().clone()).unwrap()
-        );
-        let pending = restarted
-            .observability()
-            .jumbo_gate_pending
-            .load(Ordering::Acquire);
-        if restarted.datagram_mtu() == 8960 && !pending {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "restart never converged: rung {}, gate pending {pending}",
-            restarted.datagram_mtu()
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-    assert!(
-        !text.contains("path_below_committed_mtu"),
-        "no refusal anywhere: {text}"
-    );
+    await_join_gate_settled(&restarted, victim, &buf, from);
+    assert_no_refusal(&buf);
 
     nodes.push(restarted);
     stop_all(nodes);
@@ -655,34 +678,11 @@ fn a_survivor_restarted_with_one_member_down_passes_on_a_proven_quorum() {
     // The other follower restarts against its own instance dir.
     victim_node.stop();
     fleet.rebind(victim);
+    let from = buf.lock().unwrap().len();
     let restarted = fleet.start(victim, FaultConfig::default());
 
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        assert!(
-            !consensus_failed(&restarted),
-            "a restart beside a dead member must never fail-stop\n--- capture buffer ---\n{}--- end ---",
-            String::from_utf8(buf.lock().unwrap().clone()).unwrap()
-        );
-        let pending = restarted
-            .observability()
-            .jumbo_gate_pending
-            .load(Ordering::Acquire);
-        if restarted.datagram_mtu() == 8960 && !pending {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "restart never converged beside a dead member: rung {}, gate pending {pending}",
-            restarted.datagram_mtu()
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-    assert!(
-        !text.contains("path_below_committed_mtu"),
-        "no refusal anywhere: {text}"
-    );
+    let text = await_join_gate_settled(&restarted, victim, &buf, from);
+    assert_no_refusal(&buf);
     assert!(
         text.contains(r#""event":"jumbo_gate_passed""#)
             && text.contains(r#""proven_voters":1,"voters":3"#),
