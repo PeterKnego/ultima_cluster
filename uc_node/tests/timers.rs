@@ -308,19 +308,32 @@ fn a_scheduled_timer_fires_at_its_deadline_in_order_and_once() {
     let client = Client::connect(dir.path(), APP).unwrap();
 
     let t0: u64 = client.submit(&Cmd::At { id: 1, in_ms: 200 }).unwrap();
-    let _: u64 = client.submit(&Cmd::At { id: 2, in_ms: 50 }).unwrap();
-    let _: u64 = client.submit(&Cmd::Cancel { id: 2 }).unwrap();
+    // A cancel only counts if it lands in the log before the deadline. On a
+    // stalled host it can land after, and then the fire is correct, so judge by
+    // the log's own stamps and try again with a longer delay (nightly
+    // 50606836519: a 50 ms timer fired before its cancel was appended).
+    let (cancelled, cancelled_deadline) = [(2u64, 50u64), (3, 500), (4, 5_000)]
+        .into_iter()
+        .find_map(|(id, in_ms)| {
+            let at: u64 = client.submit(&Cmd::At { id, in_ms }).unwrap();
+            let cancelled_at: u64 = client.submit(&Cmd::Cancel { id }).unwrap();
+            let deadline = at + in_ms * 1_000_000;
+            (cancelled_at < deadline).then_some((id, deadline))
+        })
+        .expect("no cancel reached the log before its timer's deadline");
 
-    // Keep the log moving so stamps around the deadline exist (and leave a
-    // long-dated instance armed for the pending-word check).
-    let until = Instant::now() + Duration::from_millis(600);
-    while Instant::now() < until {
-        let _: u64 = client
-            .submit(&Cmd::At {
-                id: 99,
-                in_ms: 10_000,
-            })
-            .unwrap();
+    // Keep the log moving until its clock is well past both deadlines, so
+    // stamps around them exist (and leave a long-dated instance armed for the
+    // pending-word check).
+    let past = cancelled_deadline.max(t0 + 200_000_000) + 300_000_000;
+    while client
+        .submit::<_, u64>(&Cmd::At {
+            id: 99,
+            in_ms: 10_000,
+        })
+        .unwrap()
+        <= past
+    {
         std::thread::sleep(Duration::from_millis(5));
     }
 
@@ -334,7 +347,10 @@ fn a_scheduled_timer_fires_at_its_deadline_in_order_and_once() {
     // A timer frame is stamped with its own deadline unless an earlier frame
     // already carried the clock past it — which pass order forbids here.
     assert_eq!(f1[0].time_ns, f1[0].deadline_ns);
-    assert!(fired.iter().all(|f| f.id != 2), "cancelled: {fired:?}");
+    assert!(
+        fired.iter().all(|f| f.id != cancelled),
+        "timer {cancelled} was cancelled: {fired:?}"
+    );
 
     // §4.3: every frame before the timer is stamped <= its deadline, every
     // frame after it >= the deadline.
