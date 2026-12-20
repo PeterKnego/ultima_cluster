@@ -459,7 +459,7 @@ the volatile-filesystem and `admin auth = "none"` boot warnings.
 Harness-only variables that select workload shape — `ELLE_DIR`,
 `ELLE_TARGET_OPS`, `ELLE_WORKERS`, `ELLE_MIN_FAULTS`, `ELLE_HOLD_MS`,
 `ELLE_BUDGET_SECS`, `ELLE_READ_FRAC`, `ELLE_KEYS`, `ELLE_SEED`,
-`ELLE_JAVA_XMX`, `ELLE_VOTE_ORDER_TRIES`, `ELLE_STRICT_MODEL` — are documented
+`ELLE_OP_PACE_US`, `ELLE_JAVA_XMX`, `ELLE_VOTE_ORDER_TRIES`, `ELLE_STRICT_MODEL` — are documented
 where they are used, in `scripts/elle_check.sh` and `scripts/elle_mutation.sh`.
 
 `ELLE_DIR` and `ELLE_MUT_DIR` must not point at `tmpfs`.

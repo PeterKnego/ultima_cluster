@@ -86,7 +86,8 @@ fn tempdir() -> tempfile::TempDir {
 
 // ------------------------------------------------------------------- worker
 
-/// One unthrottled worker: `read_frac` reads / `1 - read_frac` appends over
+/// One worker, unthrottled unless `op_pace` is non-zero (then each op starts at
+/// least that long after the previous one): `read_frac` reads / `1 - read_frac` appends over
 /// `keys` hot keys. Clean-tier passes call with `read_frac = 0.5`,
 /// `fatal_tolerant = false` (a `Fatal` outcome then panics — a real client bug
 /// on a healthy cluster). The mutation passes pass `fatal_tolerant = true`: an
@@ -106,11 +107,15 @@ fn elle_worker(
     read_frac: f64,
     fatal_tolerant: bool,
     op_deadline: Duration,
+    op_pace: Duration,
 ) {
     let mut conn = WorkerConn::new(dirs, id as usize);
     // Initial process ids 0..n_workers are pre-allocated by EdnRecorder::new.
     let mut process = id as u64;
+    let mut next_op = Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(next_op.saturating_duration_since(Instant::now()));
+        next_op = Instant::now() + op_pace;
         let deadline = Instant::now() + op_deadline;
         let key = rng.random_range(0..keys);
         if !rng.random_bool(read_frac) {
@@ -336,6 +341,7 @@ fn run_pass<F, V>(
                     0.5,
                     false,
                     Duration::from_secs(15),
+                    Duration::ZERO,
                 )
             })
         })
@@ -752,9 +758,13 @@ fn run_mutation_pass<F, V>(
     // the worker give up and cycle back to reads (the read-barrier tooth needs
     // reads to keep hitting the stale isolated leader, not stall 15 s per append).
     let op_deadline = Duration::from_millis(env_u64("ELLE_OP_DEADLINE_MS", 1500));
+    // `ELLE_TARGET_OPS` is a floor: the pass also runs until the faults land, so
+    // unpaced workers on a fast host write a history too big for elle-cli's
+    // heap (every read records its whole list, so the size grows with the
+    // square of the op count). Pacing bounds it without starving later cycles.
+    let op_pace = Duration::from_micros(env_u64("ELLE_OP_PACE_US", 0));
     // Minimum nemesis cycles before the pass may stop (a rare tooth needs many
-    // isolation windows to land once). Independent of the op target so history
-    // size stays bounded by throughput, not cycle count.
+    // isolation windows to land once).
     let min_faults = env_u64("ELLE_MIN_FAULTS", 6) as u32;
 
     let _g = serialize();
@@ -789,6 +799,7 @@ fn run_mutation_pass<F, V>(
                     read_frac,
                     true,
                     op_deadline,
+                    op_pace,
                 )
             })
         })

@@ -52,6 +52,10 @@ STRICT_MODEL="${ELLE_STRICT_MODEL:-strong-serializable}"
 JAVA_XMX="${ELLE_JAVA_XMX:-2g}"
 BUDGET="${ELLE_MUTATION_BUDGET_SECS:-150}"
 VOTE_ORDER_TRIES="${ELLE_VOTE_ORDER_TRIES:-3}"
+# Per-worker gap between ops in the commit-quorum passes: 4 workers at 2 ms is at
+# most ~16k ops over the ~8 s its 4 faults take. Unpaced, a fast runner wrote 64k
+# and elle-cli gave no verdict (weekly run 50611309047).
+CQ_PACE_US="${ELLE_OP_PACE_US:-2000}"
 
 command -v "$JAVA" >/dev/null 2>&1 || { echo "error: java not found" >&2; exit 1; }
 command -v jq >/dev/null 2>&1 || { echo "error: jq not found" >&2; exit 1; }
@@ -85,7 +89,8 @@ hist() { echo "$MUT_DIR/$1/${2#elle_}/history.edn"; }
 # JVM out of heap at the 2–3 GiB this tier allows (2026-10-04 weekly red: the
 # truncated JSON read as "missing" and the message blamed the driver), while
 # the plain run decides the same history in ~1.5 GiB. elle-cli's stderr goes
-# to `<history>.elle.err`, so a checker failure names its cause.
+# to `<history>.elle.err`, and its stdout joins it when there is no verdict: the
+# JVM's own "Terminating due to java.lang.OutOfMemoryError" line is on STDOUT.
 valid_under() {
     [ -f "$2" ] || { echo missing; return; }
     local out v
@@ -94,7 +99,7 @@ valid_under() {
     v="$(printf '%s\n' "$out" | awk 'END { print $NF }')"
     case "$v" in
         true|false|unknown) echo "$v" ;;
-        *) echo checker-failed ;;
+        *) printf 'stdout: %s\n' "$out" >>"$2.$1.elle.err"; echo checker-failed ;;
     esac
 }
 
@@ -113,7 +118,7 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 
 echo "== CONTROL: feature-on build, UC2_MUTATION unset — every pass must be clean =="
 # commit-quorum's pass: strict-clean control.
-ec="$(gen ctl_cq elle_mut_commit_quorum "" ELLE_TARGET_OPS=4000 ELLE_MIN_FAULTS=4 ELLE_WORKERS=4)"
+ec="$(gen ctl_cq elle_mut_commit_quorum "" ELLE_TARGET_OPS=4000 ELLE_MIN_FAULTS=4 ELLE_WORKERS=4 ELLE_OP_PACE_US="$CQ_PACE_US")"
 [ "$ec" = 0 ] || fail "control commit_quorum pass errored (exit $ec) — see $MUT_DIR/ctl_cq.log"
 h="$(hist ctl_cq elle_mut_commit_quorum)"; v="$(valid_under "$STRICT_MODEL" "$h")"
 [ "$v" = true ] || fail "control commit_quorum not strict-clean (valid?=$v: $(why_not "$v" "$h" "$STRICT_MODEL" "$MUT_DIR/ctl_cq.log")) — feature not inert"
@@ -129,7 +134,7 @@ ec="$(gen ctl_vo elle_mut_vote_order "" ELLE_TARGET_OPS=3000 ELLE_MIN_FAULTS=10 
 echo "OK: control clean (all three passes)"
 
 echo "== TOOTH 1/3: commit-quorum-minus-one — elle verdict must flip to INVALID =="
-ec="$(gen cq elle_mut_commit_quorum commit-quorum-minus-one ELLE_TARGET_OPS=4000 ELLE_MIN_FAULTS=4 ELLE_WORKERS=4)"
+ec="$(gen cq elle_mut_commit_quorum commit-quorum-minus-one ELLE_TARGET_OPS=4000 ELLE_MIN_FAULTS=4 ELLE_WORKERS=4 ELLE_OP_PACE_US="$CQ_PACE_US")"
 h="$(hist cq elle_mut_commit_quorum)"
 vs="$(valid_under serializable "$h")"; vst="$(valid_under "$STRICT_MODEL" "$h")"
 [ "$vst" = false ] || fail "commit-quorum NOT caught (strict valid?=$vst: $(why_not "$vst" "$h" "$STRICT_MODEL" "$MUT_DIR/cq.log")) — a real verdict of true means raise dose, never weaken"
