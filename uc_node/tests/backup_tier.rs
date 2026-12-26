@@ -702,8 +702,8 @@ mod writer_e2e {
     }
 
     /// Submit `n` frames to whichever running node serves, following
-    /// leadership while it settles, and wait until the node that took the
-    /// last of them has APPLIED every frame it took; returns that node.
+    /// leadership while it settles, and wait until that node has APPLIED
+    /// every one of them; returns that node.
     ///
     /// #155: `Node::submit` only queues a payload for the consensus agent, so
     /// the leader's `append` read right after submitting can sit below frames
@@ -711,57 +711,66 @@ mod writer_e2e {
     /// sample returned early, and a total read next was stale (by a whole
     /// 500-frame batch on CI). No position target is exact here (padding and
     /// cluster frames share the log), but `SumSm`'s total is: it is the
-    /// leader's total when this node started taking frames plus every tag it
-    /// accepted, and frames still in flight from an earlier leader are inside
-    /// that starting total, since a linearizable read commits them first.
+    /// leader's total before the batch plus every tag in it.
+    ///
+    /// That holds only while one node leads for one term. A deposed leader
+    /// may truncate frames it appended, and it keeps frames still queued
+    /// until it leads again, so the expected total may never arrive. If
+    /// leadership moves, the whole batch is therefore submitted again from a
+    /// fresh total. The cluster can end up with more than `n` new frames;
+    /// callers want the load, not a count.
     fn submit_following(c: &Cluster, n: u64) -> usize {
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut left = n;
-        let mut at: Option<usize> = None;
-        let mut expected = 0u64;
-        while left > 0 {
-            assert!(Instant::now() < deadline, "no leader took the writes");
+        let mut attempt = 0u64;
+        let mut last = String::from("no node served");
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "no leader took and applied {n} frames within one term; \
+                 {attempt} attempts, last: {last}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
             let Some(i) = c.running().into_iter().find(|&i| c.node(i).can_serve()) else {
-                std::thread::yield_now();
                 continue;
             };
-            if at != Some(i) {
-                at = Some(i);
-                expected = query_total(c, i);
+            let term = c.node(i).current_term();
+            let Ok(before) = try_query_total(c, i) else {
+                continue;
+            };
+            attempt += 1;
+            // A tag range of its own per attempt, so frames left over from an
+            // earlier attempt do not add up to this one's total.
+            let tag = 3_000_000 + attempt * 1_000_000;
+            if submit_some(c.node(i), n, tag) < n {
+                last = format!("node {i} stopped taking frames in term {term}");
+                continue;
             }
-            let tag = 3_000_000 + left;
-            let took = submit_some(c.node(i), left, tag);
-            for k in 0..took {
-                expected = expected.wrapping_add(tag + k);
+            let expected = before + (tag..tag + n).sum::<u64>();
+            let mut total = before;
+            while Instant::now() < deadline {
+                if let Ok(t) = try_query_total(c, i) {
+                    total = t;
+                }
+                if total == expected {
+                    return i;
+                }
+                // Past `expected`: an earlier attempt's queued frames landed
+                // in this term too, so the sum no longer says which applied.
+                let node = c.node(i);
+                if total > expected || !node.can_serve() || node.current_term() != term {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
             }
-            left -= took;
+            let k = c.node(i).counters();
+            last = format!(
+                "node {i} term {term} (now {}): total {total} expected {expected}; \
+                 commit {} append {}",
+                c.node(i).current_term(),
+                k.commit.load_acquire(),
+                k.append.load_acquire(),
+            );
         }
-        let at = at.expect("n > 0 frames were submitted");
-        let last_total = std::cell::Cell::new(0u64);
-        await_until_diag(
-            60,
-            "the leader applied every frame it took",
-            || {
-                // A linearizable read is leader-only, and the state is the
-                // cluster's: if an election lands meanwhile, ask whoever
-                // serves now rather than the deposed node.
-                let Some(i) = c.running().into_iter().find(|&i| c.node(i).can_serve()) else {
-                    return false;
-                };
-                last_total.set(query_total(c, i));
-                last_total.get() == expected
-            },
-            || {
-                let k = c.node(at).counters();
-                format!(
-                    "\n  node {at}: total {} expected {expected}; commit {} append {}",
-                    last_total.get(),
-                    k.commit.load_acquire(),
-                    k.append.load_acquire(),
-                )
-            },
-        );
-        at
     }
 
     /// [`submit_following`] for a test that runs long enough to see an
@@ -1055,31 +1064,49 @@ mod writer_e2e {
         cfg
     }
 
-    /// A linearizable read of the SumSm total through node `i`. SumSm
+    /// One linearizable read of the SumSm total through node `i`. SumSm
     /// answers its raw 8-byte LE total; bincode decodes `[u8; 8]` as exactly
-    /// those 8 bytes.
+    /// those 8 bytes. `Err` is the read's two "ask again" answers, `Retry`
+    /// and `NotLeader`; anything else panics.
+    fn try_query_total(c: &Cluster, i: usize) -> Result<u64, uc_client::ClientError> {
+        let client = uc_client::Client::connect(&c.nodes[i].dir, c.app).expect("client");
+        let raw: Result<[u8; 8], _> = client.query_linearizable(&());
+        client.shutdown();
+        match raw {
+            Ok(r) => Ok(u64::from_le_bytes(r)),
+            Err(e @ (uc_client::ClientError::Retry | uc_client::ClientError::NotLeader { .. })) => {
+                Err(e)
+            }
+            Err(e) => panic!("linearizable query on node {i}: {e:?}"),
+        }
+    }
+
+    /// A linearizable read of the SumSm total, asking node `i` first and then
+    /// whichever node serves: the answer is the cluster's, not the node's.
     ///
     /// #168: RETRY is the documented answer of a node that is briefly unable
     /// to serve the read (side-effect-free, so a caller retries). A node can
     /// read `can_serve()` while its read barrier still answers it — right
-    /// after a partition heals, say — so it is retried, bounded so a node
-    /// that never answers still fails, by name.
+    /// after a partition heals, say. NOT_LEADER is what the same node answers
+    /// once an election deposes it, which can land between the caller picking
+    /// `i` and the read. Both are retried, bounded so a cluster that never
+    /// answers still fails, by name.
     fn query_total(c: &Cluster, i: usize) -> u64 {
-        let client = uc_client::Client::connect(&c.nodes[i].dir, c.app).expect("client");
         let deadline = Instant::now() + Duration::from_secs(30);
-        let raw: [u8; 8] = loop {
-            match client.query_linearizable(&()) {
-                Err(uc_client::ClientError::Retry) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(2))
-                }
-                other => {
-                    break other
-                        .unwrap_or_else(|e| panic!("linearizable query on node {i}: {e:?}"));
-                }
+        let mut ask = i;
+        loop {
+            match try_query_total(c, ask) {
+                Ok(total) => return total,
+                Err(e) => assert!(
+                    Instant::now() < deadline,
+                    "linearizable query (first node {i}, last node {ask}): {e:?}"
+                ),
             }
-        };
-        client.shutdown();
-        u64::from_le_bytes(raw)
+            std::thread::sleep(Duration::from_millis(2));
+            if let Some(l) = c.running().into_iter().find(|&l| c.node(l).can_serve()) {
+                ask = l;
+            }
+        }
     }
 
     // ------------------------------------------------- reading the tier back
@@ -1746,6 +1773,22 @@ mod writer_e2e {
             listing.chunks
         );
         eprintln!("second instant: S0={s0} P={p} final={last:?} samples={samples}");
+    }
+
+    /// `query_total` is handed the node that led when the caller last looked,
+    /// and an election can depose it before the read lands. The read must then
+    /// follow the leader; it used to panic on `NotLeader` (PR #208, PR #215).
+    #[test]
+    fn a_total_read_follows_the_leader() {
+        let _g = serialize();
+        let mut c = spawn(3, 0, opts("tier-qtf", false), |_| None);
+        start_sums(&mut c);
+        let l = submit_following(&c, 100);
+        let total = query_total(&c, l);
+        assert_ne!(total, 0, "the writes moved the total");
+        for i in c.running() {
+            assert_eq!(query_total(&c, i), total, "asked through node {i}");
+        }
     }
 
     /// Spec §5.3 / §11.2, the Review-Focus-1 test: a chunk never holds
