@@ -252,6 +252,18 @@ If a stale answer is not acceptable, use a linearizable read.
 - **Cluster schedulers** (Nomad). Two leaders must never place the same work.
   The placement is one FSM, and the launch goes out through the output
   handler. ✅
+- **Coordinators for distributed compute** (graphics processing unit (GPU)
+  jobs, batch inference, Monte Carlo runs, rendering). A client divides a job
+  into chunks. The FSM holds the state of the schedule: the owner of each
+  chunk, its lease and its result. The compute itself never runs in `apply`,
+  because each node would do all of the work again. External workers claim
+  chunks, do the work and submit the result as a command. A lease expires on
+  log time, and the log position of the claim lets the FSM refuse a late result.
+  A chunk can run more than once, so its work must be idempotent. Large inputs
+  and results stay in a different store, and the command holds a reference. You
+  supply the workers, their protocol and that store. Compute where the chunks
+  exchange data at high rates also needs its own network layer, for example the
+  Message Passing Interface (MPI). 🔧
 - **Cluster state for search engines and databases** (Elasticsearch, InfluxDB
   meta nodes). ✅ for the metadata. You supply the data plane.
 - **Schema registries and feature-flag stores.** No consumer can see version
