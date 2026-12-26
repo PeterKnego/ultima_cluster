@@ -823,42 +823,83 @@ impl Replay<'_> {
 /// (purged). Extracted verbatim from `replay_from`'s search; shared with the
 /// sender's NAK replay path (M4).
 ///
-/// PURGE-RACE TOLERANCE (post-M7 t3b): this is called LOCK-FREE by the sender's
-/// `serve_nak_from_journal` (it holds no purge lock), so a concurrent
+/// PURGE-RACE TOLERANCE (post-M7 t3b, #166): this is called LOCK-FREE by the
+/// sender's `serve_nak_from_journal` (it holds no purge lock), so a concurrent
 /// `purge_below` can drop the segment backing `first`/`mid`/`lo` in the window
 /// between the `first_seq()`/`last_seq()` snapshot and any read below — a read
-/// of a since-purged seq then returns `Ok(None)`. Treat that as "the search
-/// target is now below the floor" (`Ok(None)`) rather than panicking on an
-/// `expect`: every lock-free caller already handles below-floor as "purged, not
-/// servable" (`serve_nak_from_journal` via `.ok().flatten()` -> break;
-/// `replay_from`/`replay_journal_from` -> `PositionPurged`/`Ok(None)`). A
-/// genuine journal I/O error still propagates via `?`. Absent a race (the
-/// boot-time single-threaded callers) no read here ever returns `None`, so the
-/// behavior is identical; only the raced case now degrades gracefully instead
-/// of crashing the sender agent. Exercised by `tests/archive_stress.rs` arm D.
+/// of a since-purged seq then returns `Ok(None)`. That says the SEARCH was
+/// overtaken, not that `pos` is purged: blocks far below `pos` may be the ones
+/// that went. So a vanished block restarts the search whenever the floor moved,
+/// and `Ok(None)` means only "below the floor" (every caller acts on that:
+/// the sender upgrades the follower to a tier install or a snapshot session).
+/// Each restart needs `first_seq` to have risen, so the loop ends when the
+/// purge stops, or once the floor passes `pos`. A block missing under an
+/// UNMOVED floor (a concurrent truncation) is still `Ok(None)`. A genuine
+/// journal I/O error propagates via `?`. Exercised by `tests/archive_stress.rs`
+/// (arm D) and the `find_block_*` unit tests below, which place a purge between
+/// two chosen reads.
 pub fn find_block(journal: &Journal, pos: u64) -> Result<Option<(u64, u64)>, ArchiveError> {
-    let (Some(first), Some(last)) = (journal.first_seq(), journal.last_seq()) else {
-        return Ok(None);
-    };
-    let Some((first_meta, _)) = journal.read(first)? else {
-        return Ok(None); // `first` purged out from under us: below the floor now
+    find_block_with(journal, pos, |seq| journal.read(seq))
+}
+
+/// [`find_block`] with its block read passed in, so a test can move the floor
+/// at an exact point of the search.
+fn find_block_with(
+    journal: &Journal,
+    pos: u64,
+    mut read: impl FnMut(u64) -> Result<Option<(u64, Vec<u8>)>, uc_journal::JournalError>,
+) -> Result<Option<(u64, u64)>, ArchiveError> {
+    loop {
+        let (Some(first), Some(last)) = (journal.first_seq(), journal.last_seq()) else {
+            return Ok(None);
+        };
+        match search_blocks(&mut read, pos, first, last)? {
+            BlockSearch::Found(seq, base) => return Ok(Some((seq, base))),
+            BlockSearch::BelowFirst => return Ok(None),
+            BlockSearch::Vanished => {
+                if journal.first_seq().is_none_or(|now| now <= first) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+/// One pass of [`find_block`]'s search over the `[first, last]` snapshot.
+enum BlockSearch {
+    Found(u64, u64),
+    /// `pos` is below the first block's base: purged.
+    BelowFirst,
+    /// A block in the snapshot could not be read: purged (or truncated) while
+    /// the search ran, which says nothing about `pos`.
+    Vanished,
+}
+
+fn search_blocks(
+    read: &mut impl FnMut(u64) -> Result<Option<(u64, Vec<u8>)>, uc_journal::JournalError>,
+    pos: u64,
+    first: u64,
+    last: u64,
+) -> Result<BlockSearch, ArchiveError> {
+    let Some((first_meta, _)) = read(first)? else {
+        return Ok(BlockSearch::Vanished);
     };
     if pos < first_meta {
-        return Ok(None);
+        return Ok(BlockSearch::BelowFirst);
     }
     // greatest block with base <= pos
     let (mut lo, mut hi) = (first, last);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        let Some((meta, _)) = journal.read(mid)? else {
-            return Ok(None); // purged mid-search
+        let Some((meta, _)) = read(mid)? else {
+            return Ok(BlockSearch::Vanished);
         };
         if meta <= pos { lo = mid } else { hi = mid - 1 }
     }
-    let Some((base, _)) = journal.read(lo)? else {
-        return Ok(None); // purged mid-search
+    let Some((base, _)) = read(lo)? else {
+        return Ok(BlockSearch::Vanished);
     };
-    Ok(Some((lo, base)))
+    Ok(BlockSearch::Found(lo, base))
 }
 
 /// Replay archived frames starting at `pos` over a bare `&Journal` — the
@@ -1657,6 +1698,58 @@ mod tests {
             }
             other => panic!("expected PositionPurged, got {other:?}"),
         }
+    }
+
+    /// #166: a purge landing before ANY one read of the lock-free search must
+    /// not make a retained position answer `None` — the sender takes `None` as
+    /// "below the purge floor" and asks a live follower to install a set.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn find_block_finds_a_retained_position_whichever_read_a_purge_overtakes() {
+        let mut overtaken = 0;
+        for at in 0.. {
+            let (archive, _b, frames, _dir) = archive_with_blocks(8);
+            let journal = archive.journal_arc();
+            let pos = frames[29]; // inside block 7, the last
+            let expected = find_block(&journal, pos).unwrap();
+            assert_eq!(expected.map(|(seq, _)| seq), Some(7));
+            let (mut reads, mut vanished) = (0, false);
+            let found = find_block_with(&journal, pos, |seq| {
+                if reads == at {
+                    journal.purge_before(6).unwrap();
+                    assert_eq!(journal.first_seq(), Some(7));
+                }
+                reads += 1;
+                let block = journal.read(seq)?;
+                vanished |= block.is_none();
+                Ok(block)
+            })
+            .unwrap();
+            assert_eq!(found, expected, "purge before read {at}");
+            overtaken += vanished as u32;
+            if reads <= at {
+                break; // the search ended before the purge: every read covered
+            }
+        }
+        assert!(overtaken > 0, "no purge overtook the search");
+    }
+
+    /// The other side of the retry: a position the overtaking purge DID drop
+    /// is still `None`.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn find_block_answers_none_when_the_overtaking_purge_drops_the_position() {
+        let (archive, _b, frames, _dir) = archive_with_blocks(8);
+        let journal = archive.journal_arc();
+        let mut purged = false;
+        let found = find_block_with(&journal, frames[1], |seq| {
+            if !std::mem::replace(&mut purged, true) {
+                journal.purge_before(6).unwrap();
+            }
+            journal.read(seq)
+        })
+        .unwrap();
+        assert_eq!(found, None);
     }
 
     #[test]
